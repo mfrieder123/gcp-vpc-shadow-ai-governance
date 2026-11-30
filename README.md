@@ -9,6 +9,12 @@ It implements a **3-phase, native Google Cloud networking architecture** to disc
 
 ---
 
+## Workshop slides
+
+Use the [Shadow AI VPC governance workshop slides (Google Slides)](https://docs.google.com/presentation/d/1r87iZu4jU0BPICuEluGKWCYWSD78P2X1JrE8GxX1Opw/edit) for a one-hour walkthrough of how to spot AI traffic in DNS and flow logs, test egress rules on a small set of workloads, and validate the results with the [demo simulator](03-demo-simulator/).
+
+The slides are shared by invitation. If you don’t have access, ask your workshop organizer or follow the [public companion guide](docs/medium-article.md).
+
 ## Repository Structure
 
 ```text
