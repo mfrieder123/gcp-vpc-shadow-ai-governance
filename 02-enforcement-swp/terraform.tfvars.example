@@ -4,7 +4,23 @@ vpc_name             = "ai-workloads-vpc"
 workload_subnet_name = "ai-workloads-subnet"
 workload_subnet_cidr = "10.10.0.0/20"
 
-# Start with "ALLOW" for Phase 2 canary audit, then flip to "DENY" for Phase 3 active blocking.
+# Egress posture:
+#   - "prod_allowlist" (recommended for production): default-deny egress; explicitly allow each required service.
+#   - "dev_denylist"   (dev/sandbox guardrail only): blocks known Shadow AI catalog while logging general HTTPS.
+egress_posture = "prod_allowlist"
+
+# Explicitly approved non-AI services (used in "prod_allowlist" mode; manage via PR review).
+approved_prod_egress_domains = [
+  "example.com", # Sandbox simulator control domain—replace with real approved endpoints in production
+]
+
+# Explicitly approved external AI/MCP partner endpoints (allowed in both modes).
+approved_external_ai_domains = [
+  "mcp.approved-partner.example.com",
+]
+
+# Start with "ALLOW" for Phase 2 canary audit (collect SNI logs to build your allowlist),
+# then flip to "DENY" for Phase 3 active enforcement.
 swp_enforcement_mode = "ALLOW"
 
 governed_vm_tag = "governed-ai-egress"

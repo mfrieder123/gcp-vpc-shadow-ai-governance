@@ -2,6 +2,9 @@
 -- Query 1: Fast Shadow AI Domain Inventory (Cloud DNS Query Logs)
 -- =============================================================================
 -- Run in Cloud Logging -> Log Analytics (or BigQuery via linked dataset).
+-- Note: Static domain catalogs are intended for discovery, alerting, and dev
+-- guardrails. Because new AI/MCP endpoints appear constantly, production VPCs
+-- should enforce default-deny egress with an explicit allowlist (see 02-enforcement-swp/).
 -- Replace `YOUR_PROJECT_ID.global.shadow_ai_audit._AllLogs` with:
 --   - `YOUR_PROJECT_ID.global.shadow_ai_audit._AllLogs` (created by 01-discovery)
 --   - OR `YOUR_PROJECT_ID.global._Default._AllLogs` (existing Google Cloud projects)

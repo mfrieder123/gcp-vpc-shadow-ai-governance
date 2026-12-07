@@ -3,8 +3,13 @@ output "swp_gateway_ip" {
   value       = google_network_services_gateway.ai_swp_next_hop.addresses[0]
 }
 
+output "egress_posture" {
+  description = "Active egress posture ('prod_allowlist' = default-deny + allowlist, 'dev_denylist' = dev/sandbox denylist guardrail)."
+  value       = var.egress_posture
+}
+
 output "swp_enforcement_mode" {
-  description = "Active enforcement profile on the Shadow AI URL list (ALLOW = Canary, DENY = Enforced)."
+  description = "Active enforcement profile (ALLOW = Phase 2 canary audit, DENY = Phase 3 active blocking)."
   value       = var.swp_enforcement_mode
 }
 

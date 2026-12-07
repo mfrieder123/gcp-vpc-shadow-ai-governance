@@ -7,6 +7,8 @@ This repository is the companion implementation to the Medium guide:
 
 It implements a **3-phase, native Google Cloud networking architecture** to discover, alert on, and govern VPC-originated Shadow AI (external LLM APIs, personal consumer AI Studio keys, external model hubs, and unvetted remote MCP servers) while steering teams onto a fast, private **Golden Path** to **Vertex AI**, **Model Garden**, and **Gemini Enterprise**.
 
+> **Environment-Tiered Egress Posture:** Static Shadow AI denylists are hard to keep current as new LLM endpoints, aggregators, and remote MCP servers emerge continuously. Use the curated denylist catalog for **discovery, alerting, and development-environment guardrails** (`egress_posture = "dev_denylist"`). For **production environments**, enforce **default-deny egress with an explicit allowlist** (`egress_posture = "prod_allowlist"`, the module default), explicitly approving each new external service via pull request.
+
 ---
 
 ## Workshop slides
@@ -31,7 +33,7 @@ gcp-vpc-shadow-ai-governance/
 │       └── 03_rogue_mcp_tunnel_watch.sql     # Detects unvetted remote MCP / tunneling / serverless edge endpoints
 ├── 02-enforcement-swp/                # Phase 3: Transparent L7 egress governance + Private Golden Path
 │   ├── main.tf                        # Proxy-only subnet, SWP (NEXT_HOP_ROUTING_MODE), PBRs with safe DEFAULT_ROUTING bypasses, QUIC guard
-│   ├── url_lists_and_policies.tf      # Reusable google_network_security_url_lists + ALLOW/DENY CEL rules
+│   ├── url_lists_and_policies.tf      # Reusable url_lists supporting prod_allowlist (default-deny) & dev_denylist postures
 │   ├── golden_path_psc.tf             # Private Service Connect (target = "vpc-sc") + Private Cloud DNS for *.googleapis.com
 │   ├── variables.tf / outputs.tf / versions.tf / terraform.tfvars.example
 │   └── ncc_hub_example/
@@ -95,12 +97,13 @@ You will see the test VM's outbound Shadow AI DNS lookups and correlated outboun
 
 ### Step 3 — Deploy Phase 2 Canary Enforcement (`02-enforcement-swp/`)
 
-Deploy **Secure Web Proxy** in `NEXT_HOP_ROUTING_MODE` + the **Private Service Connect (`vpc-sc`) Golden Path**, starting with `swp_enforcement_mode = "ALLOW"` (canary audit mode):
+Deploy **Secure Web Proxy** in `NEXT_HOP_ROUTING_MODE` + the **Private Service Connect (`vpc-sc`) Golden Path**, choosing the posture that matches your environment (`egress_posture = "prod_allowlist"` by default for production default-deny, or `"dev_denylist"` for development guardrails) and starting with `swp_enforcement_mode = "ALLOW"` (canary audit mode):
 
 ```bash
 cd ../02-enforcement-swp
 cp terraform.tfvars.example terraform.tfvars
-# Start with swp_enforcement_mode = "ALLOW" to validate L7 visibility safely
+# Keep swp_enforcement_mode = "ALLOW" to validate L7 visibility and collect real SNI
+# hostnames so you can populate approved_prod_egress_domains / approved_external_ai_domains
 terraform init
 terraform apply
 ```
@@ -109,14 +112,16 @@ Next, attach the `governed-ai-egress` network tag to the simulator VM (`enable_s
 
 ### Step 4 — Flip to Phase 3 Hard Enforcement (`DENY`)
 
-In `02-enforcement-swp/terraform.tfvars`, change one variable:
+Once you have reviewed the canary SNI logs and explicitly added every legitimate external service to `approved_prod_egress_domains` and `approved_external_ai_domains` (for production), change one variable in `02-enforcement-swp/terraform.tfvars`:
 
 ```hcl
 swp_enforcement_mode = "DENY"
 ```
 
 Apply and re-run `verify.sh` on the simulator VM:
-- **External LLM APIs & Model Hubs** (`api.openai.com`, `api.anthropic.com`, `huggingface.co`) → **BLOCKED at Layer 7** by Secure Web Proxy (`deny-shadow-ai-egress`).
+- **Known External LLM APIs & Model Hubs** (`api.openai.com`, `api.anthropic.com`, `huggingface.co`) → **BLOCKED at Layer 7** by Secure Web Proxy (`deny-shadow-ai-egress`) in both `dev_denylist` and `prod_allowlist` modes.
+- **Any New / Unlisted External Service** (including brand-new LLM APIs or unknown remote MCP servers) → **BLOCKED at Layer 7** in `prod_allowlist` mode (`default-deny-unlisted-egress`) until explicitly added to an allowlist; logged and permitted in `dev_denylist` mode (`allow-general-https`) for dev velocity.
+- **Explicitly Allowlisted Services** (`approved_external_ai_domains`, `approved_prod_egress_domains` — includes `example.com` by default for sandbox testing) → **ALLOWED** with SNI logging.
 - **Consumer AI Studio** (`generativelanguage.googleapis.com`) → **BLOCKED** (and when wrapped in a VPC-SC perimeter, personal/external API keys are blocked at the API boundary as well).
 - **Governed Vertex AI (`*-aiplatform.googleapis.com`)** → **SUCCEEDS privately** over the internal PSC endpoint (`10.10.254.10`) without touching Cloud NAT or Secure Web Proxy.
 
@@ -136,6 +141,7 @@ cd ../01-discovery && terraform destroy
 
 ## Key Production Safeguards Included
 
+- **Default-Deny Egress with Explicit Allowlists in Production (`egress_posture = "prod_allowlist"`):** Avoids brittle denylist maintenance in production by blocking all unlisted outbound HTTPS hosts (`default-deny-unlisted-egress`) unless explicitly added via GitOps PR review, while keeping `egress_posture = "dev_denylist"` available for discovery and low-friction development guardrails.
 - **Safe Policy-Based Route (PBR) Bypasses (`next_hop_other_routes = "DEFAULT_ROUTING"`):** Higher-priority PBR bypass rules protect RFC 1918 traffic (`10.0.0.0/8`, including the internal PSC IP), **IAP SSH (`35.235.240.0/20`)**, the **GCE Metadata Server (`169.254.169.254/32`)**, and `restricted.googleapis.com` VIPs (`199.36.153.4/30`) from ever being hijacked into Secure Web Proxy.
 - **QUIC (UDP/443) Egress Guard:** Because `NEXT_HOP_ROUTING_MODE` handles HTTP(S)/TCP traffic, a companion VPC firewall rule denies outbound UDP/443 on governed workloads so HTTP/3 clients cleanly negotiate HTTPS over TCP/443 through SWP instead of silently dropping or bypassing inspection.
 - **Enterprise & Regulated Org-Policy Ready:** Zero external IPs on VMs, Shielded VM (`enable_secure_boot`, `enable_vtpm`, `enable_integrity_monitoring`), OS Login, IAP-only SSH, and dedicated least-privilege Service Accounts.

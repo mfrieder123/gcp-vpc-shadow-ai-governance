@@ -45,8 +45,19 @@ variable "psc_google_apis_ip" {
   default     = "10.10.254.10"
 }
 
+variable "egress_posture" {
+  description = "Egress governance posture: 'prod_allowlist' (recommended for production: default-deny egress, allowing only explicitly allowlisted services) or 'dev_denylist' (development/sandbox guardrail: blocks known Shadow AI catalog while permitting general HTTPS with SNI logging)."
+  type        = string
+  default     = "prod_allowlist"
+
+  validation {
+    condition     = contains(["prod_allowlist", "dev_denylist"], var.egress_posture)
+    error_message = "egress_posture must be either 'prod_allowlist' (production default-deny + allowlist) or 'dev_denylist' (dev/sandbox denylist guardrail)."
+  }
+}
+
 variable "swp_enforcement_mode" {
-  description = "Controls Shadow AI rule enforcement: 'ALLOW' for Phase 2 canary audit mode, 'DENY' for Phase 3 active blocking."
+  description = "Controls enforcement on denied traffic: 'ALLOW' for Phase 2 canary audit mode (logs SNI hostnames to build allowlists safely), 'DENY' for Phase 3 active blocking."
   type        = string
   default     = "ALLOW"
 
@@ -70,8 +81,16 @@ variable "approved_external_ai_domains" {
   ]
 }
 
+variable "approved_prod_egress_domains" {
+  description = "Non-AI external services explicitly allowed in 'prod_allowlist' mode (each new production dependency must be added here via PR review). Defaults to example.com for sandbox simulator verification—replace before production use."
+  type        = list(string)
+  default = [
+    "example.com",
+  ]
+}
+
 variable "blocked_shadow_ai_domains" {
-  description = "External LLM APIs, consumer AI Studio, and model hubs subject to Shadow AI governance."
+  description = "Curated catalog of known external LLM APIs, consumer AI Studio, and model hubs. Used as the active guardrail in 'dev_denylist' mode, and strictly for high-signal telemetry tagging ahead of default-deny in 'prod_allowlist' mode (static denylists alone cannot keep up with new AI endpoints in production)."
   type        = list(string)
   default = [
     "api.openai.com",

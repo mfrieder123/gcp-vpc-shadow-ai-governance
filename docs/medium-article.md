@@ -18,7 +18,7 @@ In this guide, we walk through a battle-tested, **3-phase architecture** built e
 
 1. **Phase 1 — Observe (Zero Production Risk):** Correlate Cloud DNS Query Logs with VPC Flow Logs in Log Analytics/BigQuery and Flow Analyzer to identify *which* workloads call external AI services and *how much data* is leaving.
 2. **Phase 2 — Alert & Canary:** Flag new Shadow AI endpoints automatically and validate Layer-7 visibility before enforcing hard blocks.
-3. **Phase 3 — Enforce & Redirect to the Golden Path:** Use **Secure Web Proxy in Next-Hop Routing Mode** (or **Cloud NGFW Enterprise**) for transparent Layer-7 egress filtering, while routing approved AI traffic privately to **Vertex AI**, **Model Garden**, and **Gemini Enterprise** over **Private Service Connect (PSC)** and **VPC Service Controls**.
+3. **Phase 3 — Enforce & Redirect to the Golden Path:** Use **Secure Web Proxy in Next-Hop Routing Mode** (or **Cloud NGFW Enterprise**) for transparent Layer-7 egress filtering—using a denylist strictly as a lightweight guardrail in **development** and **default-deny egress with explicit allowlists** in **production**—while routing approved AI traffic privately to **Vertex AI**, **Model Garden**, and **Gemini Enterprise** over **Private Service Connect (PSC)** and **VPC Service Controls**.
 
 Along the way, we will also unpack two subtle networking traps that routinely catch cloud teams off guard when securing external AI APIs.
 
@@ -50,8 +50,8 @@ flowchart TD
         Vertex["Governed AI: Vertex AI, Model Garden & Gemini Enterprise (VPC-SC + Model Armor + SCC AI Protection)"]
         Route["Transparent Egress Steering (Static Route / Policy-Based Route / NCC Star Hub)"]
         SWP["Secure Web Proxy (NEXT_HOP_ROUTING_MODE) or Cloud NGFW Enterprise (SNI / URL Filtering)"]
-        Deny["DENY: Unapproved External LLMs, Model Hubs & Rogue MCP Servers"]
-        Allow["ALLOW (Logged / TLS Inspected): Approved Partner AI & MCP URL Lists"]
+        Deny["DENY — Dev: Known AI Denylist | Prod: Default-Deny All Unlisted Egress"]
+        Allow["ALLOW (Logged / TLS Inspected): Explicit Service, Partner AI & MCP Allowlists"]
 
         PSC --> Vertex
         Route --> SWP
@@ -120,7 +120,7 @@ resource "google_compute_subnetwork" "workload_subnet" {
 
 ### Query 1: Fast Shadow AI Domain Inventory (Log Analytics SQL)
 
-Once logs are flowing into your Log Analytics bucket (default view `` `PROJECT_ID.global._Default._AllLogs` ``, or the dedicated `shadow_ai_audit` bucket created by `01-discovery/`), run [01_shadow_ai_dns_inventory.sql](https://github.com/mfrieder123/gcp-vpc-shadow-ai-governance/blob/main/01-discovery/sql/01_shadow_ai_dns_inventory.sql) against a curated Shadow AI domain catalog. Notice we include **four distinct risk categories**—including consumer `generativelanguage.googleapis.com`, which is often overlooked inside Google Cloud environments when developers test with personal AI Studio keys:
+Once logs are flowing into your Log Analytics bucket (default view `` `PROJECT_ID.global._Default._AllLogs` ``, or the dedicated `shadow_ai_audit` bucket created by `01-discovery/`), run [01_shadow_ai_dns_inventory.sql](https://github.com/mfrieder123/gcp-vpc-shadow-ai-governance/blob/main/01-discovery/sql/01_shadow_ai_dns_inventory.sql) against a curated Shadow AI domain catalog. *(Treat this catalog as a **discovery baseline and development-environment guardrail**—as we cover in Phase 3, static denylists cannot keep pace with newly launched AI endpoints, so production VPCs should invert to default-deny egress with explicit allowlists.)* Notice we include **four distinct risk categories**—including consumer `generativelanguage.googleapis.com`, which is often overlooked inside Google Cloud environments when developers test with personal AI Studio keys:
 
 ```sql
 WITH shadow_ai_catalog AS (
@@ -244,9 +244,10 @@ From there, you can pivot straight into **Network Intelligence Center → Flow A
 Flipping a strict egress block on overnight is the quickest way to trigger a P1 incident and lose engineering trust. Treat Phase 2 as your two-week transition buffer:
 
 1. **Automated Shadow AI Alerts:** Turn Query 1 into a scheduled BigQuery query or a Cloud Logging log-based metric + Cloud Monitoring alert policy (implemented in [01-discovery/alerting.tf](https://github.com/mfrieder123/gcp-vpc-shadow-ai-governance/blob/main/01-discovery/alerting.tf)) that notifies your SecOps SIEM or security channel whenever a *new* workload resolves a domain in your Shadow AI catalog.
-2. **Canary L7 Visibility (Audit Mode):** Before enforcing blocks organization-wide, route a single non-production subnet through **Secure Web Proxy** (configured in Phase 3 below) with `swp_enforcement_mode = "ALLOW"` on the Shadow AI URL list. This achieves two things:
+2. **Canary L7 Visibility (Audit Mode):** Before enforcing blocks organization-wide, route a single non-production subnet through **Secure Web Proxy** (configured in Phase 3 below) with `swp_enforcement_mode = "ALLOW"`. This achieves three things:
    * It verifies application compatibility with zero downtime.
    * It catches workloads that bypassed Cloud DNS altogether (for example, using hardcoded public IPs or custom DNS-over-HTTPS resolvers), because Secure Web Proxy inspects the actual TLS **Server Name Indication (SNI)** / HTTP `Host` header at Layer 7.
+   * **It gives you the real outbound hostname inventory needed to build your production allowlist** before switching production egress to default-deny.
 
 ---
 
@@ -279,14 +280,23 @@ Historically, enterprise web proxies failed in cloud-native environments because
 
 Google Cloud's **Secure Web Proxy** solves this with **`NEXT_HOP_ROUTING_MODE`**. Instead of configuring clients, you steer outbound traffic transparently using standard VPC static routes, Policy-Based Routes (PBR), or a centralized **Network Connectivity Center (NCC) Star Hub**.
 
-### Terraform Blueprint: SWP in `NEXT_HOP_ROUTING_MODE` with AI URL Lists
+### Denylist vs. Allowlist: Match the Posture to the Environment
 
-Below is the core Terraform pattern (complete runnable modules live in [02-enforcement-swp/main.tf](https://github.com/mfrieder123/gcp-vpc-shadow-ai-governance/blob/main/02-enforcement-swp/main.tf) and [02-enforcement-swp/url_lists_and_policies.tf](https://github.com/mfrieder123/gcp-vpc-shadow-ai-governance/blob/main/02-enforcement-swp/url_lists_and_policies.tf)):
+Before writing rules, be candid about a fundamental operational reality: **a static Shadow AI denylist will always lag behind the market.** New inference providers, API aggregators, model hubs, serverless proxies, and remote MCP servers launch every week. Trying to maintain an exhaustive blocklist as your sole production defense quickly turns into fragile, never-ending whack-a-mole.
+
+The clean answer is to **separate your egress posture by environment**:
+
+* **Discovery & Development Environments (`egress_posture = "dev_denylist"`):** Use the curated Shadow AI denylist for **Phase 1 discovery, Phase 2 alerting, and lightweight development guardrails**. Blocking known unapproved AI domains while leaving general HTTPS open (and SNI-logged) stops accidental data leaks in dev/sandbox VPCs without forcing engineers to open a firewall ticket for every documentation site or package mirror.
+* **Production Environments (`egress_posture = "prod_allowlist"` — Recommended):** Enforce **default-deny egress with an explicit allowlist**. Production workloads have well-defined, reviewable external dependencies. Every approved external service—whether a partner AI/MCP endpoint or a standard SaaS API/webhook—must be explicitly added to a version-controlled URL list via pull request, and **every unlisted domain (including brand-new LLM APIs and unknown remote MCP servers) is denied by default**. You can still keep the known Shadow AI catalog as a higher-priority rule *strictly for high-signal telemetry tagging* (distinguishing known AI calls from routine new-service requests in Cloud Logging), never as your completeness boundary.
+
+### Terraform Blueprint: SWP in `NEXT_HOP_ROUTING_MODE` (Production Default-Deny + Allowlist)
+
+Below is the core Terraform pattern showing the **production default-deny posture** (`egress_posture = "prod_allowlist"`, the module default). Complete runnable modules—including the `egress_posture = "dev_denylist"` switch for development and sandbox VPCs—live in [02-enforcement-swp/main.tf](https://github.com/mfrieder123/gcp-vpc-shadow-ai-governance/blob/main/02-enforcement-swp/main.tf) and [02-enforcement-swp/url_lists_and_policies.tf](https://github.com/mfrieder123/gcp-vpc-shadow-ai-governance/blob/main/02-enforcement-swp/url_lists_and_policies.tf):
 
 1. Provisions the required regional `REGIONAL_MANAGED_PROXY` subnet.
-2. Defines two reusable `google_network_security_url_lists`: one for **explicitly approved partner AI/MCP endpoints**, and one for **blocked Shadow AI endpoints**.
-3. Attaches a `google_network_services_gateway` (`type = "SECURE_WEB_GATEWAY"`) in `NEXT_HOP_ROUTING_MODE`.
-4. Steers traffic transparently from tagged workloads using Policy-Based Routes (`google_network_connectivity_policy_based_route`) with safe `DEFAULT_ROUTING` bypass rules for internal VPC/PSC traffic and IAP SSH.
+2. Defines version-controlled `google_network_security_url_lists` for **explicitly approved partner AI/MCP endpoints**, **explicitly approved non-AI production services**, and (for dev guardrails / telemetry tagging) **known Shadow AI domains**.
+3. Enforces **default-deny egress** at Priority 1000 (`default-deny-unlisted-egress`) in production—or swaps to logged `allow-general-https` only when `egress_posture = "dev_denylist"` in development.
+4. Attaches a `google_network_services_gateway` (`type = "SECURE_WEB_GATEWAY"`) in `NEXT_HOP_ROUTING_MODE` and steers traffic transparently from tagged workloads using Policy-Based Routes (`google_network_connectivity_policy_based_route`) with safe `DEFAULT_ROUTING` bypass rules for internal VPC/PSC traffic and IAP SSH.
 
 ```hcl
 # 1. Required Regional Proxy-Only Subnet for Secure Web Proxy
@@ -299,7 +309,7 @@ resource "google_compute_subnetwork" "swp_proxy_subnet" {
   role          = "ACTIVE"
 }
 
-# 2. Reusable URL Lists (managed via GitOps / PR review)
+# 2. Reusable URL Lists (explicitly managed via GitOps / PR review)
 resource "google_network_security_url_lists" "approved_external_ai" {
   name        = "approved-external-ai-mcp"
   location    = var.region
@@ -309,10 +319,21 @@ resource "google_network_security_url_lists" "approved_external_ai" {
   ]
 }
 
+resource "google_network_security_url_lists" "approved_prod_egress" {
+  name        = "approved-prod-egress-domains"
+  location    = var.region
+  description = "Explicitly approved non-AI production external services (add each new service via PR)"
+  values = [
+    "api.approved-saas.example.com"
+  ]
+}
+
+# Known Shadow AI catalog: active guardrail in dev_denylist mode;
+# high-signal telemetry tagging ahead of default-deny in prod_allowlist mode.
 resource "google_network_security_url_lists" "blocked_shadow_ai" {
   name        = "blocked-shadow-ai-domains"
   location    = var.region
-  description = "Unapproved external LLM APIs and model hubs"
+  description = "Known external LLM APIs and model hubs (dev guardrail & prod log tagging)"
   values = [
     "api.openai.com",
     "*.openai.com",
@@ -331,7 +352,7 @@ resource "google_network_security_url_lists" "blocked_shadow_ai" {
 resource "google_network_security_gateway_security_policy" "ai_egress_policy" {
   name        = "ai-egress-governance-policy"
   location    = var.region
-  description = "L7 SNI/Host egress governance for AI workloads"
+  description = "L7 SNI/Host egress governance (default-deny + allowlist in prod)"
   # Optional: attach tls_inspection_policy when URL-path or header inspection is required
 }
 
@@ -346,7 +367,18 @@ resource "google_network_security_gateway_security_policy_rule" "allow_approved_
   basic_profile           = "ALLOW"
 }
 
-# Priority 200: Explicitly DENY Shadow AI domains (flip to ALLOW during Phase 2 canary)
+# Priority 150 (Prod): Explicitly ALLOW vetted non-AI production external services
+resource "google_network_security_gateway_security_policy_rule" "allow_approved_prod_egress" {
+  name                    = "allow-approved-prod-egress"
+  location                = var.region
+  gateway_security_policy = google_network_security_gateway_security_policy.ai_egress_policy.name
+  enabled                 = true
+  priority                = 150
+  session_matcher         = "inUrlList(host(), '${google_network_security_url_lists.approved_prod_egress.id}')"
+  basic_profile           = "ALLOW"
+}
+
+# Priority 200: Tag/block known Shadow AI endpoints (active guardrail in dev; telemetry label in prod)
 resource "google_network_security_gateway_security_policy_rule" "deny_shadow_ai" {
   name                    = "deny-shadow-ai-egress"
   location                = var.region
@@ -354,18 +386,20 @@ resource "google_network_security_gateway_security_policy_rule" "deny_shadow_ai"
   enabled                 = true
   priority                = 200
   session_matcher         = "inUrlList(host(), '${google_network_security_url_lists.blocked_shadow_ai.id}')"
-  basic_profile           = "DENY"
+  basic_profile           = var.swp_enforcement_mode # "ALLOW" in Phase 2 canary -> "DENY" in Phase 3
 }
 
-# Priority 900: Allow remaining standard HTTPS egress (or switch to default-deny in high-security envs)
-resource "google_network_security_gateway_security_policy_rule" "allow_general_web" {
-  name                    = "allow-general-https"
+# Priority 1000 (Prod): Explicit DEFAULT-DENY catch-all for every unlisted host.
+# Any newly launched LLM API, aggregator, or remote MCP server is blocked unless explicitly allowlisted.
+# (In dev_denylist mode, the repo module replaces this with a logged Priority 900 ALLOW rule.)
+resource "google_network_security_gateway_security_policy_rule" "default_deny_unlisted_egress" {
+  name                    = "default-deny-unlisted-egress"
   location                = var.region
   gateway_security_policy = google_network_security_gateway_security_policy.ai_egress_policy.name
   enabled                 = true
-  priority                = 900
+  priority                = 1000
   session_matcher         = "host() != ''"
-  basic_profile           = "ALLOW"
+  basic_profile           = var.swp_enforcement_mode # "ALLOW" in Phase 2 canary -> "DENY" in Phase 3
 }
 
 # 4. Secure Web Proxy Gateway in NEXT_HOP_ROUTING_MODE
@@ -509,7 +543,7 @@ curl -s -X POST \
 
 **What you will observe across the phases:**
 * **In Phase 1 (Before SWP routing):** Calls 2 and 3 connect—and within minutes, Query 1 and Query 2 surface the exact source VM/pod, destination domain, and outbound bytes in Log Analytics, while Flow Analyzer graphs the spike.
-* **In Phase 3 (After enabling SWP `NEXT_HOP_ROUTING_MODE` + PSC/VPC-SC):** Calls 2 and 3 are cleanly terminated by Secure Web Proxy at Layer 7 and logged to Cloud Logging with the matched `deny-shadow-ai-egress` rule—without touching a single proxy environment variable on the VM—while Call 4 succeeds privately over `10.10.254.10` inside your VPC-SC perimeter.
+* **In Phase 3 (After enabling SWP `NEXT_HOP_ROUTING_MODE` + PSC/VPC-SC):** Calls 2 and 3 are cleanly terminated by Secure Web Proxy at Layer 7 and logged to Cloud Logging with the matched `deny-shadow-ai-egress` rule (and in `prod_allowlist` mode, any *other* unlisted domain—including newly launched LLM APIs or unknown MCP servers—is equally terminated by `default-deny-unlisted-egress` until explicitly added to an allowlist)—without touching a single proxy environment variable on the VM—while Call 4 succeeds privately over `10.10.254.10` inside your VPC-SC perimeter.
 
 ---
 
@@ -521,7 +555,7 @@ You don't need a six-month security transformation program to get value from thi
 2. **Run [Query 1](https://github.com/mfrieder123/gcp-vpc-shadow-ai-governance/blob/main/01-discovery/sql/01_shadow_ai_dns_inventory.sql) & [Query 2](https://github.com/mfrieder123/gcp-vpc-shadow-ai-governance/blob/main/01-discovery/sql/02_correlate_dns_and_flows.sql)** in Log Analytics against the last 7 days of logs to build an objective baseline of external LLM APIs, consumer AI Studio keys, model hubs, and unexpected tunnel/MCP endpoints.
 3. **Review top talkers in Flow Analyzer** alongside app owners—distinguishing sanctioned experiments from risky production data leaks.
 4. **Provision the Golden Path first:** Deploy PSC (`target = "vpc-sc"`) + Private Cloud DNS + Vertex AI / Model Garden access so developers have an immediate, faster landing spot.
-5. **Roll out SWP (`NEXT_HOP_ROUTING_MODE`) or Cloud NGFW Enterprise URL Filtering** in canary `ALLOW`-with-logging mode for two weeks, then flip your Shadow AI URL list to `DENY`.
+5. **Roll out SWP (`NEXT_HOP_ROUTING_MODE`) or Cloud NGFW Enterprise URL Filtering** in canary `ALLOW`-with-logging mode for two weeks. In **development** VPCs, flip your Shadow AI denylist (`dev_denylist`) to `DENY` as a lightweight guardrail. In **production** VPCs, turn those two weeks of observed SNI logs into a minimal, PR-reviewed explicit allowlist (`prod_allowlist`), flip `default-deny-unlisted-egress` to `DENY`, and require explicit approval for every new outbound service.
 
 *All companion Terraform modules, Log Analytics SQL queries, and the 10-minute verification simulator are available on GitHub: [github.com/mfrieder123/gcp-vpc-shadow-ai-governance](https://github.com/mfrieder123/gcp-vpc-shadow-ai-governance).*
 
